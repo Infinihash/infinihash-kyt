@@ -23,12 +23,12 @@ from infinihash_kyt import Client  # `KYT` is an identical alias
 client = Client(api_key="kyt_...")  # or set INFINIHASH_KYT_KEY in your env
 
 # Screen a wallet
-r = client.screen.address("0x722122dF12D4e14e13Ac3b6895a86e84145b6967", chain="ethereum")
+r = client.screen.address("0x098B716B8Aaf21512996dC57EB0615e2383E2f96", chain="ethereum")
 print(r["risk_score"], r["risk_level"])
 
 # Open a case
 case = client.cases.create(
-    address="0x722122dF12D4e14e13Ac3b6895a86e84145b6967",
+    address="0x098B716B8Aaf21512996dC57EB0615e2383E2f96",
     chain="ethereum",
     notes="High-risk exposure detected from automated screen.",
 )

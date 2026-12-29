@@ -15,4 +15,4 @@ def test_client_constructs():
 
 
 def test_version():
-    assert infinihash_kyt.__version__ == "0.2.2"
+    assert infinihash_kyt.__version__ == "0.2.3"
