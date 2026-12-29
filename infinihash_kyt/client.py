@@ -1,4 +1,4 @@
-"""Infinihash KYT Python SDK — v0.2.2
+"""Infinihash KYT Python SDK — v0.2.3
 
 Thin requests wrapper around the Infinihash KYT API (https://kyt.infinihash.com).
 Covers the full public surface: screening, cases, SAR workflow, webhooks, API key
@@ -12,19 +12,19 @@ Quick start
 
     # Screen a wallet
     result = client.screen.address(
-        "0x722122dF12D4e14e13Ac3b6895a86e84145b6967",
+        "0x098B716B8Aaf21512996dC57EB0615e2383E2f96",
         chain="ethereum",
     )
     print(result["risk_score"], result["risk_level"])
 
     # Open a compliance case and add a note
-    case = client.cases.create(address="0x722122dF12D4e14e13Ac3b6895a86e84145b6967")
+    case = client.cases.create(address="0x098B716B8Aaf21512996dC57EB0615e2383E2f96")
     client.cases.add_note(case["id"], "Reviewed — escalating to SAR workflow.")
 
     # Register a webhook for high-risk alerts
     client.webhooks.create(
         url="https://your-server.example.com/hooks/kyt",
-        events=["high_risk_screening"],
+        events=["screening.high_risk"],
     )
 
 Auth
@@ -40,6 +40,7 @@ All non-2xx responses raise KYTError(status, message, body).
 from __future__ import annotations
 
 import os
+import time
 from typing import Any, List, Optional
 
 import requests
@@ -48,15 +49,19 @@ DEFAULT_BASE_URL = "https://kyt.infinihash.com"
 DEFAULT_TIMEOUT = 30
 
 # Supported chains — informational only, server validates the canonical list.
-CHAINS = ["ethereum", "bitcoin", "tron", "solana", "polygon", "bnb", "arbitrum", "avalanche"]
+CHAINS = ["ethereum", "base", "polygon", "bsc", "arbitrum", "optimism", "avalanche",
+          "bitcoin", "tron", "solana"]
 
-# Webhook event types
+# Webhook event types. webhooks.list_events() returns the live list.
 WEBHOOK_EVENTS = [
-    "high_risk_screening",
-    "case_escalated",
-    "sar_deadline_approaching",
-    "sar_filed",
-    "bulk_complete",
+    "screening.completed",
+    "screening.high_risk",
+    "monitor.alert",
+    "case.created",
+    "case.closed",
+    "sanctions.list_updated",
+    "sanctions.retroactive_hit",
+    "stablecoin.frozen",
 ]
 
 
@@ -87,8 +92,8 @@ class Screen(_Resource):
     """Wallet and transaction screening.
 
     All screenings are asynchronous: the initial POST returns immediately with
-    status="pending". Poll screen.get(id) until status="complete" (typically
-    under 2 seconds for cached addresses).
+    status="queued", or "complete" when the answer is already known. Use
+    screen.wait(result) to poll until it is final.
     """
 
     def address(self, address: str, chain: str = "ethereum") -> dict:
@@ -110,6 +115,26 @@ class Screen(_Resource):
     def get(self, screening_id: str) -> dict:
         """Fetch a screening by ID. Poll until status == 'complete'."""
         return self._c._request("GET", f"/api/v1/screen/{screening_id}")
+
+    def transaction(self, tx_hash: str, chain: str = "ethereum") -> dict:
+        """Screen a transaction: every party to it, not just the sender. The
+        result's `transaction` field lists who was checked."""
+        return self._c._request(
+            "POST",
+            "/api/v1/screen",
+            json={"type": "transaction", "value": tx_hash, "chain": chain},
+        )
+
+    def wait(self, screening: dict, timeout: float = 60, interval: float = 1.0) -> dict:
+        """Poll until a screening is final. Raises TimeoutError if it is not,
+        so an unfinished screen is never mistaken for a clean one."""
+        deadline = time.monotonic() + timeout
+        while screening["status"] in ("queued", "processing", "pending"):
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"screening {screening['id']} still {screening['status']}")
+            time.sleep(interval)
+            screening = self.get(screening["id"])
+        return screening
 
     def address_frequency(self, address: str, chain: str = "ethereum") -> dict:
         """Return historical screening frequency for an address.
@@ -245,7 +270,8 @@ class Webhooks(_Resource):
 
     Webhooks deliver push notifications to your server when
     screening events occur. Payloads are signed with HMAC-SHA256 using
-    your webhook secret — verify the X-KYT-Signature header on receipt.
+    your webhook secret — verify X-KYT-Signature-V2 with X-Signature-Timestamp
+    (https://kyt.infinihash.com/docs).
     """
 
     def list_events(self) -> list:
@@ -267,8 +293,8 @@ class Webhooks(_Resource):
         Args:
             url:         HTTPS URL that will receive POST payloads.
             events:      List of event types to subscribe to.
-                         Defaults to ["high_risk_screening"].
-            description: Human label for the webhook (optional).
+                         Defaults to ["screening.high_risk"].
+            description: Ignored by the API; kept so existing calls still work.
 
         Returns:
             Webhook dict with id, secret (shown once — store it securely).
@@ -276,11 +302,7 @@ class Webhooks(_Resource):
         return self._c._request(
             "POST",
             "/api/v1/webhooks",
-            json={
-                "url": url,
-                "events": events or ["high_risk_screening"],
-                "description": description,
-            },
+            json={"url": url, "events": events or ["screening.high_risk"]},
         )
 
     def update(
@@ -393,39 +415,36 @@ class Wallet(_Resource):
 # ---------------------------------------------------------------------------
 
 class Bulk(_Resource):
-    """Batch-screen multiple addresses in a single API call.
+    """Screen up to 500 addresses in one call.
 
-    Ideal for onboarding sweeps or periodic portfolio re-screening.
-    Results are processed asynchronously — poll bulk.status() until complete,
-    then fetch results with bulk.export(job_id).
+        job = client.bulk.screen([{"address": "0xABC..."}, {"address": "T..."}])
+        ids = [s["id"] for s in job["screenings"]]
+        client.bulk.status(ids)        # poll until every status is "complete"
+        csv_text = client.bulk.export(ids)
+
+    Check job["rejected"]: addresses that cannot be screened are listed there
+    with a reason and get no screening.
     """
 
     def screen(self, addresses: List[dict]) -> dict:
-        """Submit a batch screening job (JSON body).
-
-        Args:
-            addresses: List of dicts, each with "address" and "chain" keys.
-                       Example: [{"address": "0xABC...", "chain": "ethereum"}]
+        """Submit a batch. Each item needs "address"; "chain" is only needed to
+        pick between EVM chains.
 
         Returns:
-            Dict with job_id and poll_url.
+            Dict with submitted, screenings (address, chain, id) and rejected.
         """
-        return self._c._request("POST", "/api/v1/bulk", json={"addresses": addresses})
+        return self._c._request("POST", "/api/v1/bulk", json={"items": addresses})
 
-    def status(self) -> dict:
-        """Return the status of the most recent bulk job for your organisation."""
-        return self._c._request("GET", "/api/v1/bulk/status")
+    def status(self, ids: List[str]) -> list:
+        """Status and score of up to 500 screenings, by the ids screen() returned."""
+        return self._c._request("GET", "/api/v1/bulk/status", params={"ids": ",".join(ids)})
 
-    def export(self, job_id: str) -> dict:
-        """Download the results of a completed bulk job.
-
-        Args:
-            job_id: UUID returned by bulk.screen().
-
-        Returns:
-            Dict with results list and summary statistics.
-        """
-        return self._c._request("GET", f"/api/v1/bulk/export/{job_id}")
+    def export(self, ids: List[str]) -> str:
+        """Completed results for these screening ids, as CSV text."""
+        job_id = "batch"  # only names the file; ids choose the rows
+        raw = self._c._request("GET", f"/api/v1/bulk/export/{job_id}",
+                               params={"ids": ",".join(ids)}, raw=True)
+        return raw.decode("utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -456,8 +475,8 @@ class TravelRule(_Resource):
             "POST",
             "/api/v1/travel-rule/check",
             json={
-                "originator": originator,
-                "beneficiary": beneficiary,
+                "originator_address": originator,
+                "beneficiary_address": beneficiary,
                 "amount_usd": amount_usd,
                 "chain": chain,
             },
@@ -519,25 +538,23 @@ class Intel(_Resource):
 # ---------------------------------------------------------------------------
 
 class Monitor(_Resource):
-    """Simple monitoring subscriptions.
+    """Watch a wallet and get alerted when its risk or activity changes."""
 
-    Prefer the Webhooks resource for new integrations — it supports full
-    CRUD, HMAC signing, and event filtering.
-    """
+    def register(self, address: str, chain: str = "ethereum",
+                 webhook_url: Optional[str] = None, threshold: int = 50) -> dict:
+        """Watch an address. Alerts go to `webhook_url` if given, and to every
+        webhook subscribed to "monitor.alert"."""
+        body: dict = {"address": address, "chain": chain, "threshold": threshold}
+        if webhook_url:
+            body["webhook_url"] = webhook_url
+        return self._c._request("POST", "/api/v1/monitor", json=body)
 
-    def register(self, webhook_url: str, events: Optional[List[str]] = None) -> dict:
-        """Register a monitoring subscription (legacy endpoint)."""
-        return self._c._request(
-            "POST",
-            "/api/v1/monitor",
-            json={
-                "webhook_url": webhook_url,
-                "events": events or ["high_risk_screening"],
-            },
-        )
+    def list(self) -> dict:
+        """Every active monitor."""
+        return self._c._request("GET", "/api/v1/monitors")
 
     def delete(self, monitor_id: str) -> None:
-        """Delete a monitoring subscription."""
+        """Stop watching an address."""
         self._c._request("DELETE", f"/api/v1/monitor/{monitor_id}")
 
 
@@ -573,7 +590,7 @@ class KYT:
         from infinihash_kyt import KYT
 
         client = KYT(api_key="kyt_...")
-        result = client.screen.address("0x722122dF12D4e14e13Ac3b6895a86e84145b6967")
+        result = client.screen.address("0x098B716B8Aaf21512996dC57EB0615e2383E2f96")
         if result["risk_level"] in ("high", "critical"):
             case = client.cases.create(address=result["value"])
             client.cases.escalate_sar(case["id"])
@@ -618,7 +635,7 @@ class KYT:
         headers = {
             "X-API-Key": self.api_key,
             "Accept": "application/json",
-            "User-Agent": "infinihash-kyt-python/0.2.2",
+            "User-Agent": "infinihash-kyt-python/0.2.3",
         }
         resp = self._session.request(
             method, url, json=json, params=params, headers=headers, timeout=self.timeout
